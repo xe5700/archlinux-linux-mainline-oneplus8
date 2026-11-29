@@ -1207,7 +1207,7 @@ static struct i2c_driver imx471_driver = {
 	.probe = imx471_probe,
 	.remove = imx471_remove,
 	.driver = {
-		.name = "imx471",
+		.name = "imx471_op8",
 		.pm = &imx471_pm_ops,
 		.of_match_table = imx471_of_match,
 	},
