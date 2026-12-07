@@ -3,8 +3,10 @@
 OnePlus 8 / OnePlus 8 T-Mobile (SM8250 "instantnoodle" / "instantnoodlep")
 mainline kernel tree.
 
-Based on **Linux 7.3.6** upstream (via the Arch Linux ARM packaging tree) with a
-device-support layer on top.
+Based on **Linux 7.3.8** upstream (via the Arch Linux ARM packaging tree) with a
+device-support layer on top.  History is real upstream: the tree is shallow-rooted
+after `v7.3.6-arch1`, so every commit from 7.3.6 onward is an unchanged upstream
+commit and the device-support layer sits on top of `v7.3.8-arch1`.
 
 ## Acknowledgements
 
@@ -23,8 +25,8 @@ origin is recorded in the table further down.
 
 ## Layout
 
-- `f65000b` — Linux 7.3.6 (upstream baseline)
-- `45e486e` — OnePlus 8 support layer (this branch)
+- `v7.3.8-arch1` — upstream Linux 7.3.8 (Arch packaging tree, real history)
+- `HEAD` — OnePlus 8 support layer (9 commits on top)
 
 ## What's included (in the support commit)
 
@@ -52,7 +54,7 @@ All original SPDX copyright headers are preserved in the source files.
 
 ## `imx471` vs `imx471_op8`
 
-Upstream 7.3.6 gained its own `drivers/media/i2c/imx471.c`, but that driver is
+Upstream gained its own `drivers/media/i2c/imx471.c` in 7.3.x, but that driver is
 ACPI/CCI based and only matches Intel platforms — it has no OF match table. The
 OnePlus 8 front camera needs the OF-based downstream driver, so it lives in
 `drivers/media/i2c/imx471_op8.c` (`CONFIG_VIDEO_IMX471_OP8`) and both can be
