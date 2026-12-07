@@ -310,18 +310,6 @@ config VIDEO_IMX678
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx678.
 
-config VIDEO_IMX471_OP8
-	tristate "Sony IMX471 sensor support (OnePlus 8 downstream)"
-	depends on OF_GPIO
-	help
-	  Downstream Video4Linux2 sensor driver for the Sony IMX471 camera as
-	  found on the OnePlus 8 (SM8250 "instantnoodle") front camera.  This is
-	  an OF-based driver; the upstream VIDEO_IMX471 driver is ACPI-based and
-	  matches Intel platforms only, so both can be built at the same time.
-
-	  To compile this driver as a module, choose M here: the module will be
-	  called imx471_op8.
-
 config VIDEO_MAX9271_LIB
 	tristate
 
