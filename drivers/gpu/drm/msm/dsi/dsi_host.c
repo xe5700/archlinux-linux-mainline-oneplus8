@@ -8,6 +8,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
@@ -129,7 +130,7 @@ struct msm_dsi_host {
 	struct clk *dsi_pll_pixel_clk;
 
 	unsigned long byte_clk_rate;
-	bool byte_intf_clk_div_2;
+	unsigned long byte_intf_clk_rate;
 	unsigned long pixel_clk_rate;
 	unsigned long esc_clk_rate;
 
@@ -166,7 +167,6 @@ struct msm_dsi_host {
 
 	struct drm_display_mode *mode;
 	struct drm_dsc_config *dsc;
-	unsigned int dsc_slice_per_pkt;
 
 	/* connected device info */
 	unsigned int channel;
@@ -382,19 +382,7 @@ int msm_dsi_runtime_resume(struct device *dev)
 
 int dsi_link_clk_set_rate_6g(struct msm_dsi_host *msm_host)
 {
-	unsigned long byte_intf_clk_rate;
-	long rounded_byte_clk_rate;
 	int ret;
-
-	rounded_byte_clk_rate = clk_round_rate(msm_host->byte_clk,
-					       msm_host->byte_clk_rate);
-	if (rounded_byte_clk_rate < 0) {
-		pr_err("%s: failed to round byte clock rate, %ld\n",
-		       __func__, rounded_byte_clk_rate);
-		return rounded_byte_clk_rate;
-	}
-
-	msm_host->byte_clk_rate = rounded_byte_clk_rate;
 
 	DBG("Set clk rates: pclk=%lu, byteclk=%lu",
 	    msm_host->pixel_clk_rate, msm_host->byte_clk_rate);
@@ -413,11 +401,7 @@ int dsi_link_clk_set_rate_6g(struct msm_dsi_host *msm_host)
 	}
 
 	if (msm_host->byte_intf_clk) {
-		byte_intf_clk_rate = msm_host->byte_clk_rate;
-		if (msm_host->byte_intf_clk_div_2)
-			byte_intf_clk_rate /= 2;
-
-		ret = clk_set_rate(msm_host->byte_intf_clk, byte_intf_clk_rate);
+		ret = clk_set_rate(msm_host->byte_intf_clk, msm_host->byte_intf_clk_rate);
 		if (ret) {
 			pr_err("%s: Failed to set rate byte intf clk, %d\n",
 			       __func__, ret);
@@ -566,6 +550,9 @@ error:
 
 void dsi_link_clk_disable_6g(struct msm_dsi_host *msm_host)
 {
+	/* Drop the performance state vote when powering off */
+	if (!msm_host->power_on)
+		dev_pm_opp_set_rate(&msm_host->pdev->dev, 0);
 	clk_disable_unprepare(msm_host->esc_clk);
 	clk_disable_unprepare(msm_host->pixel_clk);
 	clk_disable_unprepare(msm_host->byte_intf_clk);
@@ -584,7 +571,6 @@ void dsi_link_clk_disable_v2(struct msm_dsi_host *msm_host)
  * dsi_adjust_pclk_for_compression() - Adjust the pclk rate for compression case
  * @mode: The selected mode for the DSI output
  * @dsc: DRM DSC configuration for this DSI output
- * @is_bonded_dsi: True if two DSI controllers are bonded
  *
  * Adjust the pclk rate by calculating a new hdisplay proportional to
  * the compression ratio such that:
@@ -600,30 +586,13 @@ void dsi_link_clk_disable_v2(struct msm_dsi_host *msm_host)
  *  FIXME: Reconsider this if/when CMD mode handling is rewritten to use
  *  transfer time and data overhead as a starting point of the calculations.
  */
-static unsigned long
-dsi_adjust_pclk_for_compression(const struct drm_display_mode *mode,
-				const struct drm_dsc_config *dsc,
-				bool is_bonded_dsi)
+static unsigned long dsi_adjust_pclk_for_compression(const struct drm_display_mode *mode,
+		const struct drm_dsc_config *dsc)
 {
-	int hdisplay, new_hdisplay, new_htotal;
+	int new_hdisplay = DIV_ROUND_UP(mode->hdisplay * drm_dsc_get_bpp_int(dsc),
+			dsc->bits_per_component * 3);
 
-	/*
-	 * For bonded DSI, split hdisplay across two links and round up each
-	 * half separately, passing the full hdisplay would only round up once.
-	 * This also aligns with the hdisplay we program later in
-	 * dsi_timing_setup()
-	 */
-	hdisplay = mode->hdisplay;
-	if (is_bonded_dsi)
-		hdisplay /= 2;
-
-	new_hdisplay = DIV_ROUND_UP(hdisplay * drm_dsc_get_bpp_int(dsc),
-				    dsc->bits_per_component * 3);
-
-	if (is_bonded_dsi)
-		new_hdisplay *= 2;
-
-	new_htotal = mode->htotal - mode->hdisplay + new_hdisplay;
+	int new_htotal = mode->htotal - mode->hdisplay + new_hdisplay;
 
 	return mult_frac(mode->clock * 1000u, new_htotal, mode->htotal);
 }
@@ -636,7 +605,7 @@ static unsigned long dsi_get_pclk_rate(const struct drm_display_mode *mode,
 	pclk_rate = mode->clock * 1000u;
 
 	if (dsc)
-		pclk_rate = dsi_adjust_pclk_for_compression(mode, dsc, is_bonded_dsi);
+		pclk_rate = dsi_adjust_pclk_for_compression(mode, dsc);
 
 	/*
 	 * For bonded DSI mode, the current DRM mode has the complete width of the
@@ -773,7 +742,6 @@ static inline enum dsi_vid_dst_format
 dsi_get_vid_fmt(const enum mipi_dsi_pixel_format mipi_fmt)
 {
 	switch (mipi_fmt) {
-	case MIPI_DSI_FMT_RGB101010:	return VID_DST_FORMAT_RGB101010;
 	case MIPI_DSI_FMT_RGB888:	return VID_DST_FORMAT_RGB888;
 	case MIPI_DSI_FMT_RGB666:	return VID_DST_FORMAT_RGB666_LOOSE;
 	case MIPI_DSI_FMT_RGB666_PACKED:	return VID_DST_FORMAT_RGB666;
@@ -786,7 +754,6 @@ static inline enum dsi_cmd_dst_format
 dsi_get_cmd_fmt(const enum mipi_dsi_pixel_format mipi_fmt)
 {
 	switch (mipi_fmt) {
-	case MIPI_DSI_FMT_RGB101010:	return CMD_DST_FORMAT_RGB101010;
 	case MIPI_DSI_FMT_RGB888:	return CMD_DST_FORMAT_RGB888;
 	case MIPI_DSI_FMT_RGB666_PACKED:
 	case MIPI_DSI_FMT_RGB666:	return CMD_DST_FORMAT_RGB666;
@@ -800,21 +767,13 @@ static void dsi_ctrl_disable(struct msm_dsi_host *msm_host)
 	dsi_write(msm_host, REG_DSI_CTRL, 0);
 }
 
-static bool msm_dsi_host_version_geq(struct msm_dsi_host *msm_host,
-				    u32 major, u32 minor)
-{
-	return msm_host->cfg_hnd->major > major ||
-	       (msm_host->cfg_hnd->major == major &&
-	       msm_host->cfg_hnd->minor >= minor);
-}
-
 bool msm_dsi_host_is_wide_bus_enabled(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
 	return msm_host->dsc &&
-		msm_dsi_host_version_geq(msm_host, MSM_DSI_VER_MAJOR_6G,
-					MSM_DSI_6G_VER_MINOR_V2_5_0);
+		(msm_host->cfg_hnd->major == MSM_DSI_VER_MAJOR_6G &&
+		 msm_host->cfg_hnd->minor >= MSM_DSI_6G_VER_MINOR_V2_5_0);
 }
 
 static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
@@ -953,10 +912,17 @@ static void dsi_update_dsc_timing(struct msm_dsi_host *msm_host, bool is_cmd_mod
 	slice_per_intf = dsc->slice_count;
 
 	total_bytes_per_intf = dsc->slice_chunk_size * slice_per_intf;
-	bytes_per_pkt = dsc->slice_chunk_size * msm_host->dsc_slice_per_pkt;
+	bytes_per_pkt = dsc->slice_chunk_size; /* * slice_per_pkt; */
 
 	eol_byte_num = total_bytes_per_intf % 3;
-	pkt_per_line = slice_per_intf / msm_host->dsc_slice_per_pkt;
+
+	/*
+	 * Typically, pkt_per_line = slice_per_intf * slice_per_pkt.
+	 *
+	 * Since the current driver only supports slice_per_pkt = 1,
+	 * pkt_per_line will be equal to slice per intf for now.
+	 */
+	pkt_per_line = slice_per_intf;
 
 	if (is_cmd_mode) /* packet data type */
 		reg = DSI_COMMAND_COMPRESSION_MODE_CTRL_STREAM0_DATATYPE(MIPI_DSI_DCS_LONG_WRITE);
@@ -1029,7 +995,7 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 
 	if (msm_host->dsc) {
 		struct drm_dsc_config *dsc = msm_host->dsc;
-		u32 bits_per_pclk;
+		u32 bytes_per_pclk;
 
 		/* update dsc params with timing params */
 		if (!dsc || !mode->hdisplay || !mode->vdisplay) {
@@ -1051,10 +1017,7 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 
 		/*
 		 * DPU sends 3 bytes per pclk cycle to DSI. If widebus is
-		 * enabled, MDP always sends out 48-bit compressed data per
-		 * pclk and on average, for video mode, DSI consumes only an
-		 * amount of compressed data equivalent to the uncompressed
-		 * pixel depth per pclk.
+		 * enabled, bus width is extended to 6 bytes.
 		 *
 		 * Calculate the number of pclks needed to transmit one line of
 		 * the compressed data.
@@ -1066,16 +1029,12 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 		 * unused anyway.
 		 */
 		h_total -= hdisplay;
-		if (wide_bus_enabled) {
-			if (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO)
-				bits_per_pclk = dsc->bits_per_component * 3;
-			else
-				bits_per_pclk = 48;
-		} else {
-			bits_per_pclk = 24;
-		}
+		if (wide_bus_enabled && !(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO))
+			bytes_per_pclk = 6;
+		else
+			bytes_per_pclk = 3;
 
-		hdisplay = DIV_ROUND_UP(msm_dsc_get_bytes_per_line(msm_host->dsc) * 8, bits_per_pclk);
+		hdisplay = DIV_ROUND_UP(msm_dsc_get_bytes_per_line(msm_host->dsc), bytes_per_pclk);
 
 		h_total += hdisplay;
 		ha_end = ha_start + hdisplay;
@@ -1112,8 +1071,12 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 		else
 			/*
 			 * When DSC is enabled, WC = slice_chunk_size * slice_per_pkt + 1.
+			 * Currently, the driver only supports default value of slice_per_pkt = 1
+			 *
+			 * TODO: Expand mipi_dsi_device struct to hold slice_per_pkt info
+			 *       and adjust DSC math to account for slice_per_pkt.
 			 */
-			wc = msm_host->dsc->slice_chunk_size * msm_host->dsc_slice_per_pkt + 1;
+			wc = msm_host->dsc->slice_chunk_size + 1;
 
 		dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM0_CTRL,
 			DSI_CMD_MDP_STREAM0_CTRL_WORD_COUNT(wc) |
@@ -1185,16 +1148,17 @@ static void dsi_op_mode_config(struct msm_dsi_host *msm_host,
 
 static void dsi_set_tx_power_mode(int mode, struct msm_dsi_host *msm_host)
 {
-	u32 data;
+	u32 data, new_data;
 
 	data = dsi_read(msm_host, REG_DSI_CMD_DMA_CTRL);
 
 	if (mode == 0)
-		data &= ~DSI_CMD_DMA_CTRL_LOW_POWER;
+		new_data = data & ~DSI_CMD_DMA_CTRL_LOW_POWER;
 	else
-		data |= DSI_CMD_DMA_CTRL_LOW_POWER;
+		new_data = data | DSI_CMD_DMA_CTRL_LOW_POWER;
 
-	dsi_write(msm_host, REG_DSI_CMD_DMA_CTRL, data);
+	if (new_data != data)
+		dsi_write(msm_host, REG_DSI_CMD_DMA_CTRL, new_data);
 }
 
 static void dsi_wait4video_done(struct msm_dsi_host *msm_host)
@@ -1239,6 +1203,26 @@ static void dsi_wait4video_eng_busy(struct msm_dsi_host *msm_host)
 	}
 }
 
+static void dsi_wait4cmd_eng_busy(struct msm_dsi_host *msm_host)
+{
+	u32 val;
+	int ret;
+
+	if (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO)
+		return;
+
+	if (!msm_host->power_on || !msm_host->enabled)
+		return;
+
+	ret = readl_poll_timeout(msm_host->ctrl_base + REG_DSI_STATUS0, val,
+				 !(val & (DSI_STATUS0_CMD_MODE_MDP_BUSY |
+					  DSI_STATUS0_CMD_MODE_DMA_BUSY)),
+				 50, 20000);
+	if (ret)
+		DRM_DEV_ERROR(&msm_host->pdev->dev,
+			      "wait for cmd engine idle timed out: 0x%x\n", val);
+}
+
 int dsi_tx_buf_alloc_6g(struct msm_dsi_host *msm_host, int size)
 {
 	struct drm_device *dev = msm_host->dev;
@@ -1254,8 +1238,6 @@ int dsi_tx_buf_alloc_6g(struct msm_dsi_host *msm_host, int size)
 
 	if (IS_ERR(data)) {
 		msm_host->tx_gem_obj = NULL;
-		drm_gpuvm_put(msm_host->vm);
-		msm_host->vm = NULL;
 		return PTR_ERR(data);
 	}
 
@@ -1457,6 +1439,7 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 	reinit_completion(&msm_host->dma_comp);
 
 	dsi_wait4video_eng_busy(msm_host);
+	dsi_wait4cmd_eng_busy(msm_host);
 
 	triggered = msm_dsi_manager_cmd_xfer_trigger(
 						msm_host->id, dma_base, len);
@@ -1724,33 +1707,8 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 	msm_host->lanes = dsi->lanes;
 	msm_host->format = dsi->format;
 	msm_host->mode_flags = dsi->mode_flags;
-	if (dsi->dsc) {
+	if (dsi->dsc)
 		msm_host->dsc = dsi->dsc;
-		if (dsi->mode_flags & MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT)
-			msm_host->dsc_slice_per_pkt = dsi->dsc->slice_count;
-		else
-			msm_host->dsc_slice_per_pkt = 1;
-	}
-
-	if (msm_host->format == MIPI_DSI_FMT_RGB101010) {
-		if (!msm_dsi_host_version_geq(msm_host, MSM_DSI_VER_MAJOR_6G,
-					      MSM_DSI_6G_VER_MINOR_V2_1_0)) {
-			DRM_DEV_ERROR(&msm_host->pdev->dev,
-				      "RGB101010 not supported on this DSI controller\n");
-			return -EINVAL;
-		}
-
-		/*
-		 * Downstream overrides RGB101010 back to RGB888 when DSC is enabled
-		 * but widebus is not. Using RGB101010 in this case may require some
-		 * extra changes.
-		 */
-		if (msm_host->dsc &&
-		    !msm_dsi_host_is_wide_bus_enabled(&msm_host->base)) {
-			dev_warn(&msm_host->pdev->dev,
-				 "RGB101010 with DSC but without widebus, may need extra changes\n");
-		}
-	}
 
 	ret = dsi_dev_attach(msm_host->pdev);
 	if (ret)
@@ -1879,6 +1837,7 @@ static int dsi_host_parse_lane_data(struct msm_dsi_host *msm_host,
 
 static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc_config *dsc)
 {
+	u8 first_line_bpg_offset = dsc->first_line_bpg_offset;
 	int ret;
 
 	if (dsc->bits_per_pixel & 0xf) {
@@ -1911,11 +1870,15 @@ static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc
 	drm_dsc_set_rc_buf_thresh(dsc);
 
 	/* DPU supports only pre-SCR panels */
-	ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_1_PRE_SCR);
+	ret = drm_dsc_setup_rc_params(dsc, first_line_bpg_offset == 15 ?
+				      DRM_DSC_1_2_444 : DRM_DSC_1_1_PRE_SCR);
 	if (ret) {
 		DRM_DEV_ERROR(&msm_host->pdev->dev, "could not find DSC RC parameters\n");
 		return ret;
 	}
+
+	if (first_line_bpg_offset == 15)
+		dsc->first_line_bpg_offset = 15;
 
 	dsc->initial_scale_value = drm_dsc_initial_scale_value(dsc);
 	dsc->line_buf_depth = dsc->bits_per_component + 1;
@@ -2044,7 +2007,6 @@ int msm_dsi_host_init(struct msm_dsi *msm_dsi)
 
 	/* fixup base address by io offset */
 	msm_host->ctrl_base += cfg->io_offset;
-	msm_host->ctrl_size -= cfg->io_offset;
 
 	ret = devm_regulator_bulk_get_const(&pdev->dev, cfg->num_regulators,
 					    cfg->regulator_data,
@@ -2170,19 +2132,16 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 
-	/* TODO: make sure dsi_cmd_mdp is idle.
-	 * Since DSI6G v1.2.0, we can set DSI_TRIG_CTRL.BLOCK_DMA_WITHIN_FRAME
-	 * to ask H/W to wait until cmd mdp is idle. S/W wait is not needed.
-	 * How to handle the old versions? Wait for mdp cmd done?
-	 */
-
 	/*
 	 * mdss interrupt is generated in mdp core clock domain
 	 * mdp clock need to be enabled to receive dsi interrupt
 	 */
 	pm_runtime_get_sync(&msm_host->pdev->dev);
-	cfg_hnd->ops->link_clk_set_rate(msm_host);
+	if (!msm_host->power_on)
+		cfg_hnd->ops->link_clk_set_rate(msm_host);
 	cfg_hnd->ops->link_clk_enable(msm_host);
+
+	dsi_wait4cmd_eng_busy(msm_host);
 
 	/* TODO: vote for bus bandwidth */
 
@@ -2190,10 +2149,14 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 		dsi_set_tx_power_mode(0, msm_host);
 
 	msm_host->dma_cmd_ctrl_restore = dsi_read(msm_host, REG_DSI_CTRL);
-	dsi_write(msm_host, REG_DSI_CTRL,
-		msm_host->dma_cmd_ctrl_restore |
-		DSI_CTRL_CMD_MODE_EN |
-		DSI_CTRL_ENABLE);
+	if ((msm_host->dma_cmd_ctrl_restore &
+	     (DSI_CTRL_CMD_MODE_EN | DSI_CTRL_ENABLE)) !=
+	    (DSI_CTRL_CMD_MODE_EN | DSI_CTRL_ENABLE)) {
+		dsi_write(msm_host, REG_DSI_CTRL,
+			msm_host->dma_cmd_ctrl_restore |
+			DSI_CTRL_CMD_MODE_EN |
+			DSI_CTRL_ENABLE);
+	}
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 1);
 
 	return 0;
@@ -2206,7 +2169,11 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 0);
-	dsi_write(msm_host, REG_DSI_CTRL, msm_host->dma_cmd_ctrl_restore);
+	if ((msm_host->dma_cmd_ctrl_restore &
+	     (DSI_CTRL_CMD_MODE_EN | DSI_CTRL_ENABLE)) !=
+	    (DSI_CTRL_CMD_MODE_EN | DSI_CTRL_ENABLE)) {
+		dsi_write(msm_host, REG_DSI_CTRL, msm_host->dma_cmd_ctrl_restore);
+	}
 
 	if (!(msg->flags & MIPI_DSI_MSG_USE_LPM))
 		dsi_set_tx_power_mode(1, msm_host);
@@ -2501,7 +2468,9 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 		goto unlock_ret;
 	}
 
-	msm_host->byte_intf_clk_div_2 = phy_shared_timings->byte_intf_clk_div_2;
+	msm_host->byte_intf_clk_rate = msm_host->byte_clk_rate;
+	if (phy_shared_timings->byte_intf_clk_div_2)
+		msm_host->byte_intf_clk_rate /= 2;
 
 	msm_dsi_sfpb_config(msm_host, true);
 
@@ -2561,6 +2530,8 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 		goto unlock_ret;
 	}
 
+	msm_host->power_on = false;
+
 	dsi_ctrl_disable(msm_host);
 
 	pinctrl_pm_select_sleep_state(&msm_host->pdev->dev);
@@ -2574,8 +2545,6 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 	msm_dsi_sfpb_config(msm_host, false);
 
 	DBG("-");
-
-	msm_host->power_on = false;
 
 unlock_ret:
 	mutex_unlock(&msm_host->dev_mutex);
