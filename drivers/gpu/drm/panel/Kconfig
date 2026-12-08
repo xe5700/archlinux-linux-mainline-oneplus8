@@ -895,7 +895,7 @@ config DRM_PANEL_SAMSUNG_AMB655UV01
 	depends on BACKLIGHT_CLASS_DEVICE
 	help
 	  DRM panel driver for the Samsung AMB655UV01 panel.
-	  This panel has a resolution of 1080x2400 @ 60hz.
+	  This panel has a resolution of 1080x2400 @ 60hz or 90hz.
 
 config DRM_PANEL_SAMSUNG_AMB655X
 	tristate "Samsung AMB655X DSI panel"

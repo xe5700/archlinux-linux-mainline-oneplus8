@@ -187,8 +187,28 @@
 		 * larger one back, so the region was handed to the page
 		 * allocator as System RAM.
 		 */
+		mpss_efs_mem: memory@80600000 {
+			reg = <0x0 0x80600000 0x0 0x100000>;
+			no-map;
+		};
+
+		aop_sec_mem: memory@80880000 {
+			reg = <0x0 0x80880000 0x0 0x80000>;
+			no-map;
+		};
+
 		removed_mem: memory@80b00000 {
 			reg = <0x0 0x80b00000 0x0 0xcd00000>;
+			no-map;
+		};
+
+		/*
+		 * Gap between the firmware-owned removed_mem region and the
+		 * camera carve-out.  The vendor DTB keeps it no-map too, so
+		 * leave it out of the linear map as well.
+		 */
+		pil_tz_gap_mem: memory@8d800000 {
+			reg = <0x0 0x8d800000 0x0 0x400000>;
 			no-map;
 		};
 
@@ -214,6 +234,15 @@
 
 		gpu_mem: gpu@8e21a000 {
 			reg = <0x0 0x8e21a000 0x0 0x2000>;
+			no-map;
+		};
+
+		/*
+		 * Same story right below gpu_mem: the vendor DTB reserves the
+		 * tail up to the npu carve-out at 0x8e300000.
+		 */
+		pil_gpu_gap_mem: memory@8e21c000 {
+			reg = <0x0 0x8e21c000 0x0 0xe4000>;
 			no-map;
 		};
 
@@ -262,6 +291,21 @@
 			no-map;
 		};
 		
+		dfps_data_mem: memory@9e300000 {
+			reg = <0x0 0x9e300000 0x0 0x100000>;
+			no-map;
+		};
+
+		dbi_dump_mem: memory@9e400000 {
+			reg = <0x0 0x9e400000 0x0 0x1400000>;
+			no-map;
+		};
+
+		hyp_high_mem: memory@b9900000 {
+			reg = <0x0 0xb9900000 0x0 0x6700000>;
+			no-map;
+		};
+
 		ramoops: ramoops@B0000000 {
 		        compatible = "ramoops";
 		        reg = <0 0xB0000000 0 0x00400000>;

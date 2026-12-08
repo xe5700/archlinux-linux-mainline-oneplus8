@@ -70,6 +70,7 @@ static int samsung_amb655uv01_on(struct samsung_amb655uv01 *ctx)
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 20);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a); //KEY ENABLE
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x10);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf5, 0x85);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x01);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf5, 0x77);

@@ -7,27 +7,23 @@
  * IIO driver for STK3310/STK3311. 7-bit I2C address: 0x48.
  */
 
-#include <linux/array_size.h>
-#include <linux/bits.h>
-#include <linux/dev_printk.h>
-#include <linux/err.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
+#include <linux/kernel.h>
 #include <linux/module.h>
-#include <linux/mutex.h>
-#include <linux/pm.h>
-#include <linux/property.h>
+#include <linux/mod_devicetable.h>
 #include <linux/regmap.h>
-#include <linux/sprintf.h>
-#include <linux/sysfs.h>
-#include <linux/types.h>
-
+#include <linux/regulator/consumer.h>
+#include <linux/property.h>
+#include <linux/of.h>
 #include <linux/iio/events.h>
 #include <linux/iio/iio.h>
 #include <linux/iio/sysfs.h>
-#include <linux/iio/types.h>
 
-#include <asm/byteorder.h>
+static const char * const stk3310_regulator_names[] = {
+	"vdd",
+	"vddio",
+};
 
 #define STK3310_REG_STATE			0x00
 #define STK3310_REG_PSCTRL			0x01
@@ -127,6 +123,9 @@ static const int stk3310_it_table[][2] = {
 struct stk3310_data {
 	struct i2c_client *client;
 	struct mutex lock;
+	bool als_enabled;
+	bool ps_enabled;
+	uint32_t ps_near_level;
 	u64 timestamp;
 	struct regmap *regmap;
 	struct regmap_field *reg_state;
@@ -137,12 +136,6 @@ struct stk3310_data {
 	struct regmap_field *reg_int_ps;
 	struct regmap_field *reg_flag_psint;
 	struct regmap_field *reg_flag_nf;
-	u32 ps_thdl;
-	u32 ps_thdh;
-	u32 ps_near_level;
-	bool als_enabled;
-	bool ps_enabled;
-	bool ps_int_enabled;
 };
 
 static const struct iio_event_spec stk3310_events[] = {
@@ -270,7 +263,7 @@ static int stk3310_read_event(struct iio_dev *indio_dev,
 		return -EINVAL;
 
 	mutex_lock(&data->lock);
-	ret = regmap_bulk_read(data->regmap, reg, &buf, sizeof(buf));
+	ret = regmap_bulk_read(data->regmap, reg, &buf, 2);
 	mutex_unlock(&data->lock);
 	if (ret < 0) {
 		dev_err(&data->client->dev, "register read failed\n");
@@ -310,18 +303,11 @@ static int stk3310_write_event(struct iio_dev *indio_dev,
 		return -EINVAL;
 
 	buf = cpu_to_be16(val);
-	ret = regmap_bulk_write(data->regmap, reg, &buf, sizeof(buf));
-	if (ret < 0) {
+	ret = regmap_bulk_write(data->regmap, reg, &buf, 2);
+	if (ret < 0)
 		dev_err(&client->dev, "failed to set PS threshold!\n");
-		return ret;
-	}
 
-	if (reg == STK3310_REG_THDH_PS)
-		data->ps_thdh = val;
-	else
-		data->ps_thdl = val;
-
-	return 0;
+	return ret;
 }
 
 static int stk3310_read_event_config(struct iio_dev *indio_dev,
@@ -353,17 +339,11 @@ static int stk3310_write_event_config(struct iio_dev *indio_dev,
 	/* Set INT_PS value */
 	mutex_lock(&data->lock);
 	ret = regmap_field_write(data->reg_int_ps, state);
-	if (ret < 0) {
+	if (ret < 0)
 		dev_err(&client->dev, "failed to set interrupt mode\n");
-		mutex_unlock(&data->lock);
-		return ret;
-	}
-
-	data->ps_int_enabled = state;
-
 	mutex_unlock(&data->lock);
 
-	return 0;
+	return ret;
 }
 
 static int stk3310_read_raw(struct iio_dev *indio_dev,
@@ -388,7 +368,7 @@ static int stk3310_read_raw(struct iio_dev *indio_dev,
 			reg = STK3310_REG_PS_DATA_MSB;
 
 		mutex_lock(&data->lock);
-		ret = regmap_bulk_read(data->regmap, reg, &buf, sizeof(buf));
+		ret = regmap_bulk_read(data->regmap, reg, &buf, 2);
 		if (ret < 0) {
 			dev_err(&client->dev, "register read failed\n");
 			mutex_unlock(&data->lock);
@@ -515,13 +495,22 @@ static int stk3310_init(struct iio_dev *indio_dev)
 	struct stk3310_data *data = iio_priv(indio_dev);
 	struct i2c_client *client = data->client;
 
-	ret = regmap_read(data->regmap, STK3310_REG_ID, &chipid);
-	if (ret < 0)
+	for (int i = 0; i < 3; i++) {
+		ret = regmap_read(data->regmap, STK3310_REG_ID, &chipid);
+		if (ret == 0)
+			break;
+		usleep_range(5000, 10000);
+	}
+	if (ret < 0) {
+		dev_err(&client->dev, "failed to read chip ID: %d\n", ret);
 		return ret;
+	}
 
 	ret = stk3310_check_chip_id(chipid);
 	if (ret < 0)
 		dev_info(&client->dev, "new unknown chip id: 0x%x\n", chipid);
+	else
+		dev_info(&client->dev, "found supported chip id: 0x%x\n", chipid);
 
 	state = STK3310_STATE_EN_ALS | STK3310_STATE_EN_PS;
 	ret = stk3310_set_state(data, state);
@@ -530,17 +519,20 @@ static int stk3310_init(struct iio_dev *indio_dev)
 		return ret;
 	}
 
-	/* Enable PS interrupts */
-	ret = regmap_field_write(data->reg_int_ps, STK3310_PSINT_EN);
-	if (ret < 0) {
-		dev_err(&client->dev, "failed to enable interrupts!\n");
-		return ret;
+	if (of_device_is_compatible(client->dev.of_node, "sensortek,stk33502")) {
+		/* Boost IR LED current & pulse width to penetrate under-display AMOLED panel */
+		regmap_write(data->regmap, STK3310_REG_PSCTRL, 0x23);
+		regmap_write(data->regmap, 0x03, 0x80);
+		/* Under-display ALS integration time ~95ms for accurate lux sensing */
+		regmap_field_write(data->reg_als_it, 9);
 	}
 
-	data->ps_int_enabled = true;
-	data->ps_thdh = STK3310_PS_MAX_VAL;
+	/* Enable PS interrupts */
+	ret = regmap_field_write(data->reg_int_ps, STK3310_PSINT_EN);
+	if (ret < 0)
+		dev_err(&client->dev, "failed to enable interrupts!\n");
 
-	return 0;
+	return ret;
 }
 
 static bool stk3310_is_volatile_reg(struct device *dev, unsigned int reg)
@@ -639,6 +631,15 @@ static int stk3310_probe(struct i2c_client *client)
 	struct iio_dev *indio_dev;
 	struct stk3310_data *data;
 
+	ret = devm_regulator_bulk_get_enable(&client->dev,
+					     ARRAY_SIZE(stk3310_regulator_names),
+					     stk3310_regulator_names);
+	if (ret)
+		return dev_err_probe(&client->dev, ret, "failed to enable regulators\n");
+
+	/* Allow 10ms for chip power-on reset (POR) to settle */
+	usleep_range(10000, 15000);
+
 	indio_dev = devm_iio_device_alloc(&client->dev, sizeof(*data));
 	if (!indio_dev)
 		return -ENOMEM;
@@ -666,15 +667,29 @@ static int stk3310_probe(struct i2c_client *client)
 	if (ret < 0)
 		return ret;
 
+	if (data->ps_near_level) {
+		__be16 buf = cpu_to_be16(data->ps_near_level);
+
+		regmap_bulk_write(data->regmap, STK3310_REG_THDH_PS, &buf, 2);
+		buf = cpu_to_be16(data->ps_near_level * 9 / 10);
+		regmap_bulk_write(data->regmap, STK3310_REG_THDL_PS, &buf, 2);
+	}
+
 	if (client->irq > 0) {
+		unsigned long irq_flags = irq_get_trigger_type(client->irq);
+
+		if (!irq_flags)
+			irq_flags = IRQF_TRIGGER_FALLING;
+
 		ret = devm_request_threaded_irq(&client->dev, client->irq,
 						stk3310_irq_handler,
 						stk3310_irq_event_handler,
-						IRQF_TRIGGER_FALLING |
-						IRQF_ONESHOT,
+						irq_flags | IRQF_ONESHOT,
 						"stk3310_event", indio_dev);
-		if (ret)
-			goto err_standby;
+		if (ret < 0) {
+			dev_warn(&client->dev, "request irq %d failed (%d), falling back to polling\n",
+				 client->irq, ret);
+		}
 	}
 
 	ret = iio_device_register(indio_dev);
@@ -701,17 +716,8 @@ static void stk3310_remove(struct i2c_client *client)
 static int stk3310_suspend(struct device *dev)
 {
 	struct stk3310_data *data;
-	int ret;
 
 	data = iio_priv(i2c_get_clientdata(to_i2c_client(dev)));
-
-	if (data->ps_int_enabled) {
-		ret = regmap_field_write(data->reg_int_ps, 0x0);
-		if (ret < 0) {
-			dev_err(dev, "failed to disable ps int at suspend.\n");
-			return ret;
-		}
-	}
 
 	return stk3310_set_state(data, STK3310_STATE_STANDBY);
 }
@@ -720,8 +726,6 @@ static int stk3310_resume(struct device *dev)
 {
 	u8 state = 0;
 	struct stk3310_data *data;
-	__be16 buf;
-	int ret;
 
 	data = iio_priv(i2c_get_clientdata(to_i2c_client(dev)));
 	if (data->ps_enabled)
@@ -729,47 +733,18 @@ static int stk3310_resume(struct device *dev)
 	if (data->als_enabled)
 		state |= STK3310_STATE_EN_ALS;
 
-	ret = stk3310_set_state(data, state);
-	if (ret < 0)
-		return ret;
-
-	if (data->ps_thdl != 0x0) {
-		buf = cpu_to_be16(data->ps_thdl);
-		ret = regmap_bulk_write(data->regmap, STK3310_REG_THDL_PS, &buf, sizeof(buf));
-		if (ret < 0) {
-			dev_err(dev, "failed to set reg THDL_PS at resume.\n");
-			return ret;
-		}
-	}
-
-	if (data->ps_thdh != STK3310_PS_MAX_VAL) {
-		buf = cpu_to_be16(data->ps_thdh);
-		ret = regmap_bulk_write(data->regmap, STK3310_REG_THDH_PS, &buf, sizeof(buf));
-		if (ret < 0) {
-			dev_err(dev, "failed to set reg THDH_PS at resume.\n");
-			return ret;
-		}
-	}
-
-	if (data->ps_int_enabled) {
-		ret = regmap_field_write(data->reg_int_ps, STK3310_PSINT_EN);
-		if (ret < 0) {
-			dev_err(dev, "failed to enable ps int at resume.\n");
-			return ret;
-		}
-	}
-
-	return 0;
+	return stk3310_set_state(data, state);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(stk3310_pm_ops, stk3310_suspend,
 				stk3310_resume);
 
 static const struct i2c_device_id stk3310_i2c_id[] = {
-	{ .name = "STK3013" },
-	{ .name = "STK3310" },
-	{ .name = "STK3311" },
-	{ .name = "STK3335" },
+	{ "STK3013" },
+	{ "STK3310" },
+	{ "STK3311" },
+	{ "STK3335" },
+	{ "STK33502" },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, stk3310_i2c_id);
@@ -788,6 +763,7 @@ static const struct of_device_id stk3310_of_match[] = {
 	{ .compatible = "sensortek,stk3310", },
 	{ .compatible = "sensortek,stk3311", },
 	{ .compatible = "sensortek,stk3335", },
+	{ .compatible = "sensortek,stk33502", },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, stk3310_of_match);
