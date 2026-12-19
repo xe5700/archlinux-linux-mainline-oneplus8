@@ -3,10 +3,10 @@
 OnePlus 8 / OnePlus 8 T-Mobile (SM8250 "instantnoodle" / "instantnoodlep")
 mainline kernel tree.
 
-Based on **Linux 7.3.8** upstream (via the Arch Linux ARM packaging tree) with a
-device-support layer on top.  History is real upstream: the tree is shallow-rooted
-after `v7.3.6-arch1`, so every commit from 7.3.6 onward is an unchanged upstream
-commit and the device-support layer sits on top of `v7.3.8-arch1`.
+Based on **Linux 7.3.9** upstream (via the Arch Linux ARM packaging tree) with a
+device-support layer on top.  Each upstream bump is recorded as a baseline commit
+whose tree matches the corresponding `v7.3.x-arch1` tag byte for byte, and the
+device-support layer is replayed on top of it.
 
 ## Acknowledgements
 
@@ -25,8 +25,8 @@ origin is recorded in the table further down.
 
 ## Layout
 
-- `v7.3.8-arch1` — upstream Linux 7.3.8 (Arch packaging tree, real history)
-- `HEAD` — OnePlus 8 support layer (9 commits on top)
+- `v7.3.9-arch1` — upstream Linux 7.3.9 (Arch packaging tree, real history)
+- `HEAD` — OnePlus 8 support layer (12 commits on top)
 
 ## What's included (in the support commit)
 
@@ -51,6 +51,11 @@ All original SPDX copyright headers are preserved in the source files.
   not handed to the kernel allocator.
 - `drivers/power/supply/power_supply_sysfs.c` — expose `charging_enabled` in
   sysfs so userspace can gate charging without a driver-private interface.
+- `drivers/power/supply/qcom_pm8150b_charger.c` — program
+  `FAST_CHARGE_CURRENT_CFG` from the battery info constant-charge current
+  (1.5 A in the board DTS), rerun AICL after programming the input limit,
+  fix the `AICL_ICL_STATUS` register name and use `regmap_update_bits` for
+  the input current limit.
 
 ## `imx471` vs `imx471_op8`
 
