@@ -411,6 +411,13 @@
 		charge-full-design-microamp-hours = <4270000>;
 		voltage-min-design-microvolt = <3400000>;
 		voltage-max-design-microvolt = <4435000>;
+		/*
+		 * Ceiling for the constant current charge phase. 16.37Wh over
+		 * 4.27Ah works out to a ~3.8V nominal single cell; 1.5A is
+		 * about 0.35C, deliberately well below the 8A the PM8150B can
+		 * source so a worn pack is not stressed.
+		 */
+		constant-charge-current-max-microamp = <1500000>;
 	};
 };
 
