@@ -72,6 +72,8 @@
 
 #define FAST_CHARGE_CURRENT_CFG			0x61
 #define FAST_CHARGE_CURRENT_SETTING_MASK	GENMASK(7, 0)
+/* The vendor tops out the fast charge current configuration at 8A. */
+#define FAST_CHARGE_CURRENT_MAX_UA		8000000
 
 #define FLOAT_VOLTAGE_CFG			0x70
 #define FLOAT_VOLTAGE_SETTING_MASK		GENMASK(7, 0)
@@ -82,7 +84,7 @@
 #define ICL_STATUS				0x107
 #define ICL_INPUT_CURRENT_LIMIT_MASK		GENMASK(7, 0)
 
-#define AICL_STATUS				0x108
+#define AICL_ICL_STATUS				0x108
 #define AICL_INPUT_CURRENT_LIMIT_MASK		GENMASK(7, 0)
 
 #define POWER_PATH_STATUS				0x10B
@@ -232,6 +234,9 @@
 
 #define BARK_BITE_WDOG_PET			0x643
 #define BARK_BITE_WDOG_PET_BIT			BIT(0)
+
+#define CMD_AICL				0x644
+#define RERUN_AICL_BIT				BIT(0)
 
 #define WD_CFG					0x651
 #define WATCHDOG_TRIGGER_AFP_EN_BIT		BIT(7)
@@ -453,10 +458,11 @@ static int smb5_get_prop_status(struct smb5_chip *chip, int *val)
 static inline int smb5_get_current_limit(struct smb5_chip *chip,
 					 unsigned int *val)
 {
-	int rc = regmap_read(chip->regmap, chip->base + AICL_STATUS, val);
+	int rc = regmap_read(chip->regmap, chip->base + AICL_ICL_STATUS, val);
 
 	if (rc >= 0)
-		*val *= CURRENT_SCALE_FACTOR;	
+		*val = (*val & AICL_INPUT_CURRENT_LIMIT_MASK) *
+			CURRENT_SCALE_FACTOR;
 	return rc;
 }
 
@@ -471,8 +477,53 @@ static int smb5_set_current_limit(struct smb5_chip *chip, unsigned int val)
 	}
 	val_raw = val / CURRENT_SCALE_FACTOR;
 
-	return regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
-		val_raw);
+	return regmap_update_bits(chip->regmap,
+				  chip->base + USBIN_CURRENT_LIMIT_CFG,
+				  USBIN_CURRENT_LIMIT_MASK, val_raw);
+}
+
+/*
+ * Program the battery side fast charge current. This is the ceiling the
+ * charger is allowed to push into the battery during the constant current
+ * phase; it is independent from the USB input current limit. Without it the
+ * setting is inherited from the bootloader and can be far below what the
+ * supply negotiated over USB.
+ */
+static int smb5_set_charge_current(struct smb5_chip *chip, unsigned int val)
+{
+	unsigned char val_raw = val / CURRENT_SCALE_FACTOR;
+
+	return regmap_update_bits(chip->regmap,
+				  chip->base + FAST_CHARGE_CURRENT_CFG,
+				  FAST_CHARGE_CURRENT_SETTING_MASK, val_raw);
+}
+
+/*
+ * Ask the charger to re-run AICL. AICL only converges onto the real input
+ * capability once it has actually been started; after programming a new ICL
+ * the stale result would otherwise stay latched in AICL_ICL_STATUS forever.
+ * The rerun is asynchronous, so do not read the result back here.
+ */
+static void smb5_run_aicl(struct smb5_chip *chip)
+{
+	unsigned int power_path;
+	int rc;
+
+	rc = regmap_read(chip->regmap, chip->base + POWER_PATH_STATUS,
+			 &power_path);
+	if (rc < 0)
+		return;
+
+	/* AICL cannot run while the input is suspended. */
+	if (power_path & P_PATH_USBIN_SUSPEND_STS_BIT)
+		return;
+
+	rc = regmap_update_bits(chip->regmap, chip->base + CMD_AICL,
+				RERUN_AICL_BIT, RERUN_AICL_BIT);
+	if (rc < 0)
+		dev_err(chip->dev, "Couldn't rerun AICL rc=%d\n", rc);
+	else
+		dev_dbg(chip->dev, "AICL rerun requested\n");
 }
 
 static int smb5_set_prop_charging_enabled(struct smb5_chip *chip, unsigned int val)
@@ -530,6 +581,7 @@ static void smb5_status_change_work(struct work_struct *work)
 	}
 
 	smb5_set_current_limit(chip, current_ua);
+	smb5_run_aicl(chip);
 	power_supply_changed(chip->chg_psy);
 }
 
@@ -846,6 +898,7 @@ static int smb5_probe(struct platform_device *pdev)
 	struct power_supply_desc *desc;
 	struct smb5_chip *chip;
 	int rc, irq;
+	int charge_ua;
 
 	chip = devm_kzalloc(&pdev->dev, sizeof(*chip), GFP_KERNEL);
 	if (!chip)
@@ -914,6 +967,30 @@ static int smb5_probe(struct platform_device *pdev)
 				FLOAT_VOLTAGE_SETTING_MASK, rc);
 	if (rc < 0)
 		return dev_err_probe(chip->dev, rc, "Couldn't set vbat max\n");
+
+	/*
+	 * Program the battery side fast charge current. The bootloader leaves
+	 * this at a conservative value, which caps the charge rate regardless
+	 * of how much current the USB supply actually offers.
+	 */
+	charge_ua = chip->batt_info->constant_charge_current_max_ua;
+	if (charge_ua < 0) {
+		/*
+		 * No explicit configuration: fall back to a 0.5C rate, which
+		 * is a safe default for any pack capacity.
+		 */
+		charge_ua = chip->batt_info->charge_full_design_uah / 2;
+		dev_dbg(chip->dev, "no charge current configured, using 0.5C\n");
+	}
+	charge_ua = clamp_val(charge_ua, 0, FAST_CHARGE_CURRENT_MAX_UA);
+	if (charge_ua > 0) {
+		rc = smb5_set_charge_current(chip, charge_ua);
+		if (rc < 0)
+			return dev_err_probe(chip->dev, rc,
+					     "Couldn't set fast charge current\n");
+		dev_dbg(chip->dev, "fast charge current set to %u uA\n",
+			charge_ua);
+	}
 
 	rc = smb5_init_irq(chip, &irq, "bat-ov", smb5_handle_batt_overvoltage);
 	if (rc < 0)
