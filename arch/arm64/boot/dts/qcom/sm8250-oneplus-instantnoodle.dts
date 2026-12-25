@@ -1137,7 +1137,12 @@
 
     charger@66 {
         compatible = "ti,bq25980";
-        status = "ok";
+        /*
+         * BQ25980 is a 2S (7.0-9.54V input) charge pump; this board is a
+         * single-cell pack with a 5V/6A warp charge path, so the device
+         * cannot work here and only fails its probe with -110.
+         */
+        status = "disabled";
         reg = <0x66>;
         interrupt-parent = <&tlmm>;
         interrupts = <0x0f 0x00>;
