@@ -262,6 +262,9 @@
 #define CURRENT_MAX_UA			DCP_CURRENT_UA
 #define ICL_MAX_UA			5000000
 
+/* Attempts to get a charger type result before staying at SDP_CURRENT_UA */
+#define APSD_MAX_RETRIES		5
+
 /* pmi8150b registers represent current in increments of 1/40th of an amp */
 #define CURRENT_SCALE_FACTOR		50000
 
@@ -327,6 +330,8 @@ struct smb5_chip {
 	u8 initial_usb_suspend;
 	u8 initial_charge_enable;
 	u8 tcpm_scan_retries;
+	/* APSD retries since the last plug event */
+	unsigned int apsd_retries;
 
 	struct iio_channel *usb_in_i_chan;
 	struct iio_channel *usb_in_v_chan;
@@ -418,16 +423,19 @@ static int smb5_apsd_get_charger_type(struct smb5_chip *chip, int *val)
 		*val = POWER_SUPPLY_USB_TYPE_CDP;
 	} else if (stat & DCP_CHARGER_BIT){
 		*val = POWER_SUPPLY_USB_TYPE_DCP;
-	} else if (stat & OCP_CHARGER_BIT){
-		*val = POWER_SUPPLY_USB_TYPE_DCP;
-	} else if (stat & FLOAT_CHARGER_BIT){
-		*val = POWER_SUPPLY_USB_TYPE_DCP;
 	} else if (stat & QC_2P0_BIT){
 		*val = POWER_SUPPLY_USB_TYPE_DCP;
 	} else if (stat & QC_3P0_BIT){
 		*val = POWER_SUPPLY_USB_TYPE_DCP;
-	} else {
+	} else if (stat & SDP_CHARGER_BIT) {
 		*val = POWER_SUPPLY_USB_TYPE_SDP;
+	} else {
+		/*
+		 * OCP or FLOAT. When plugged in at runtime, a computer is
+		 * reported as either one and a wall charger as OCP as well,
+		 * so this does not tell how much the source can supply.
+		 */
+		*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	}
 
 	return 0;
@@ -757,7 +765,7 @@ static void smb5_status_change_work(struct work_struct *work)
 	bool tcpm_online, has_tcpm, sdp_mode;
 	int present, tcpm_ua;
 	int charger_type;
-	int count, rc;
+	int count, rc, reset_rc;
 	struct smb5_chip *chip;
 
 	chip = container_of(work, struct smb5_chip, status_change_work.work);
@@ -815,19 +823,40 @@ static void smb5_status_change_work(struct work_struct *work)
 			msleep(100);
 		}
 
-		if (rc < 0 && rc != -EAGAIN) {
-			dev_err(chip->dev, "get charger type failed: %d\n", rc);
-			return;
-		}
-
 		if (rc < 0) {
-			rc = regmap_update_bits(chip->regmap,
-						chip->base + CMD_APSD,
-						APSD_RERUN_BIT,
-						APSD_RERUN_BIT);
+			/*
+			 * The limit register keeps the value of the previous
+			 * source. Go back to the safe default until the new one
+			 * has been identified.
+			 */
+			reset_rc = smb5_set_icl_current(chip, SDP_CURRENT_UA,
+							true);
+			if (reset_rc < 0)
+				dev_err(chip->dev,
+					"failed to reset input current: %d\n",
+					reset_rc);
+
+			if (rc != -EAGAIN) {
+				dev_err(chip->dev,
+					"get charger type failed: %d\n", rc);
+				return;
+			}
+
+			if (chip->apsd_retries >= APSD_MAX_RETRIES) {
+				dev_warn(chip->dev,
+					 "charger detection did not finish, staying at %u mA\n",
+					 SDP_CURRENT_UA / 1000);
+				return;
+			}
+
+			/* Let a running detection finish before restarting it */
+			if (chip->apsd_retries++)
+				regmap_update_bits(chip->regmap,
+						   chip->base + CMD_APSD,
+						   APSD_RERUN_BIT,
+						   APSD_RERUN_BIT);
 			schedule_delayed_work(&chip->status_change_work,
 					      msecs_to_jiffies(1000));
-			dev_dbg(chip->dev, "get charger type failed, rerun apsd\n");
 			return;
 		}
 
@@ -933,6 +962,7 @@ static int smb5_get_property(struct power_supply *psy,
 			     union power_supply_propval *val)
 {
 	struct smb5_chip *chip = power_supply_get_drvdata(psy);
+	int rc;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_MANUFACTURER:
@@ -955,7 +985,13 @@ static int smb5_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_HEALTH:
 		return smb5_get_prop_health(chip, &val->intval);
 	case POWER_SUPPLY_PROP_USB_TYPE:
-		return smb5_apsd_get_charger_type(chip, &val->intval);
+		rc = smb5_apsd_get_charger_type(chip, &val->intval);
+		if (rc == -EAGAIN) {
+			/* An error would suppress the whole uevent */
+			val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+			return 0;
+		}
+		return rc;
 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
 		return smb5_get_prop_charging_enabled(chip, &val->intval);
 	default:
@@ -1013,6 +1049,16 @@ static irqreturn_t smb5_handle_batt_overvoltage(int irq, void *data)
 static irqreturn_t smb5_handle_usb_plugin(int irq, void *data)
 {
 	struct smb5_chip *chip = data;
+	int rc;
+
+	/*
+	 * The limit register keeps the value of the previous source. Go back
+	 * to the safe default until the new one has been identified.
+	 */
+	rc = smb5_set_icl_current(chip, SDP_CURRENT_UA, true);
+	if (rc < 0)
+		dev_err(chip->dev, "failed to reset input current: %d\n", rc);
+	chip->apsd_retries = 0;
 
 	power_supply_changed(chip->chg_psy);
 
@@ -1038,7 +1084,7 @@ static irqreturn_t smb5_handle_wdog_bark(int irq, void *data)
 
 	power_supply_changed(chip->chg_psy);
 
-	rc = regmap_write(chip->regmap, BARK_BITE_WDOG_PET,
+	rc = regmap_write(chip->regmap, chip->base + BARK_BITE_WDOG_PET,
 			  BARK_BITE_WDOG_PET_BIT);
 	if (rc < 0)
 		dev_err(chip->dev, "Couldn't pet the dog rc=%d\n", rc);
